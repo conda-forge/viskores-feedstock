@@ -3,3 +3,11 @@ github_actions_labels:
     then: blacksmith-16vcpu-ubuntu-2404
   - if: linux and aarch64
     then: blacksmith-16vcpu-ubuntu-2404-arm
+
+# MPI variants; only nompi on Windows
+mpi:
+  - nompi
+  - if: unix
+    then:
+      - mpich
+      - openmpi

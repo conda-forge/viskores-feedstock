@@ -4,7 +4,17 @@
 context:
   version: "1.2.0"
   soversion: ${{ (version | split('.'))[:2] | join('.') }}
-  build_number: 1
+  # note: not named build_number, since rattler-build overrides that variable
+  # with the final build number when rendering build.string
+  build: 2
+  # MPI variants (see recipe/variants.yaml): nompi, mpich, openmpi
+  # The build string starts with this prefix, so packages can depend on:
+  #   `viskores * mpi_mpich_*` for mpich
+  #   `viskores * mpi_*` for any mpi
+  #   `viskores * nompi_*` for no mpi
+  mpi_prefix: ${{ "nompi" if mpi == "nompi" else "mpi_" ~ mpi }}
+  mpi_enabled: ${{ "OFF" if mpi == "nompi" else "ON" }}
+  device: ${{ "cpu" if cuda_compiler_version == "None" else "cuda" ~ cuda_compiler_version }}
   viskores_modules: >-
     cont
     filter_clean_grid
@@ -30,6 +40,10 @@ context:
     worklet
   common_flags: -DCMAKE_BUILD_TYPE=Release -DViskores_ENABLE_HDF5_IO=ON -DViskores_USE_DEFAULT_TYPES_FOR_VTK=ON
   cuda_flags: -DViskores_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES='75;75-virtual'
+  # MPI variants link against a parallel HDF5 (`hdf5 * mpi_<mpi>_*`), whose
+  # headers include mpi.h: Viskores_HDF5_IS_PARALLEL adds MPI::MPI_CXX to
+  # viskores_io for that.
+  mpi_flags: -DViskores_ENABLE_MPI=${{ mpi_enabled }} -DViskores_HDF5_IS_PARALLEL=${{ mpi_enabled }}
   parallel_build_flag: ${{ '-j8' if cuda_compiler_version != "None" else '-j' }}
 
 package:
@@ -43,10 +57,13 @@ source:
     - patches/0001-shorten-header-filenames-windows-max-path.patch
 
 build:
-  number: ${{ build_number }}
-  string: ${{ "cuda" ~ cuda_compiler_version ~ "_h" ~ hash ~ "_" ~ build_number if cuda_compiler_version != "None" else "cpu_h" ~ hash ~ "_" ~ build_number }}
+  # prioritize the nompi variant via the build number
+  number: ${{ build | int + 100 if mpi == "nompi" else build }}
+  string: ${{ mpi_prefix }}_${{ device }}_h${{ hash }}_${{ build | int + 100 if mpi == "nompi" else build }}
   skip:
     - cuda_compiler_version != "None" and win
+    # only nompi is supported on Windows
+    - mpi != "nompi" and win
     # nvcc 13.4 gets killed (exit 137) compiling the filter_flow
     # ParticleAdvectionInstantiation*.cxx files; CUDA 12.9 builds fine.
     - cuda_compiler_version == "13.4"
@@ -57,7 +74,7 @@ build:
   script:
     - if: unix
       then:
-        - cmake -GNinja -S $SRC_DIR -B build -DCMAKE_INSTALL_PREFIX=$PREFIX -DViskores_ENABLE_OPENMP=ON ${{ common_flags }} ${{ cuda_flags if cuda_compiler_version != "None" }}
+        - cmake -GNinja -S $SRC_DIR -B build -DCMAKE_INSTALL_PREFIX=$PREFIX -DViskores_ENABLE_OPENMP=ON ${{ common_flags }} ${{ mpi_flags }} ${{ cuda_flags if cuda_compiler_version != "None" }}
         - cmake --build build ${{ parallel_build_flag }}
         - cmake --install build
         - Viskores_DIR=$PREFIX cmake -GNinja -S $SRC_DIR/examples/smoke_test/ -B smoke_test_build
@@ -65,15 +82,31 @@ build:
         - if: x86_64
           then:
             - ./smoke_test_build/smoke_test
+        # MPI: build a small program against the installed package and run it on
+        # two ranks; it checks a global (MPI-reduced) field range.
+        - if: mpi != "nompi"
+          then:
+            - Viskores_DIR=$PREFIX cmake -GNinja -S $RECIPE_DIR/mpi_test/ -B mpi_test_build
+            - cmake --build mpi_test_build
+            - if: x86_64
+              then:
+                - if: mpi == "openmpi"
+                  then:
+                    - export OMPI_ALLOW_RUN_AS_ROOT=1
+                    - export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+                - mpiexec -n 2 ./mpi_test_build/mpi_test 2
     - if: win
       then:
-        - cmake -GNinja -S %SRC_DIR% -B build -DCMAKE_INSTALL_PREFIX=%LIBRARY_PREFIX% ${{ common_flags }}
+        - cmake -GNinja -S %SRC_DIR% -B build -DCMAKE_INSTALL_PREFIX=%LIBRARY_PREFIX% ${{ common_flags }} ${{ mpi_flags }}
         - cmake --build build -j
         - cmake --install build
 
 requirements:
   run_exports:
     - ${{ pin_subpackage("viskores", upper_bound='x.x') }}
+    # nompi and mpi builds are not ABI compatible: installed headers depend on
+    # VISKORES_ENABLE_MPI and the DIY library is viskoresdiympi(_nompi)
+    - viskores * ${{ mpi_prefix }}_*
   build:
     - ${{ compiler('c') }}
     - ${{ compiler('cxx') }}
@@ -89,7 +122,12 @@ requirements:
     - ninja
     - pkg-config
   host:
+    - if: mpi != "nompi"
+      then: ${{ mpi }}
+    # list hdf5 twice: the bare name gets the version pin from the variant
+    # config, the second spec selects the matching nompi/mpi build
     - hdf5
+    - hdf5 * ${{ mpi_prefix }}_*
     - if: cuda_compiler_version != "None"
       then: cuda-version=${{ cuda_compiler_version }}
     - if: linux
@@ -97,6 +135,9 @@ requirements:
     - if: osx
       then: llvm-openmp
   run:
+    # hdf5 (mpi_<mpi>_* builds) run_exports its matching build string
+    - if: mpi != "nompi"
+      then: ${{ mpi }}
     - if: cuda_compiler_version != "None"
       then:
         - __cuda
@@ -109,12 +150,17 @@ tests:
             test -f $PREFIX/lib/libviskores_${module}.so.${{ version }}
             test -f $PREFIX/lib/libviskores_${module}.so.${{ soversion }}
           done
+          test -f $PREFIX/lib/libviskoresdiympi${{ "_nompi" if mpi == "nompi" else "" }}.so.${{ version }}
       - if: osx
         then: |
           for module in ${{ viskores_modules }}; do
             test -f $PREFIX/lib/libviskores_${module}.${{ version }}.dylib
             test -f $PREFIX/lib/libviskores_${module}.${{ soversion }}.dylib
           done
+          test -f $PREFIX/lib/libviskoresdiympi${{ "_nompi" if mpi == "nompi" else "" }}.${{ version }}.dylib
+      - if: unix
+        then: |
+          grep -q 'set(Viskores_ENABLE_MPI "${{ mpi_enabled }}")' $PREFIX/lib/cmake/viskores-${{ soversion }}/ViskoresConfig.cmake
       - if: win
         then: |
           for %%m in (${{ viskores_modules }}) do (
@@ -122,6 +168,7 @@ tests:
             if not exist %LIBRARY_PREFIX%\lib\viskores_%%m.lib exit 1
           )
           if not exist %LIBRARY_PREFIX%\include\viskores-${{ soversion }} exit 1
+          if not exist %LIBRARY_PREFIX%\bin\viskoresdiympi_nompi.dll exit 1
 
 about:
   homepage: https://github.com/Viskores/viskores
