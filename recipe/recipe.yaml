@@ -83,12 +83,13 @@ build:
           then:
             - ./smoke_test_build/smoke_test
         # MPI: build a small program against the installed package and run it on
-        # two ranks; it checks a global (MPI-reduced) field range.
+        # two ranks; it checks a global (MPI-reduced) field range. It runs on all
+        # native builds (incl. osx-arm64 and linux-aarch64), not when cross-compiling.
         - if: mpi != "nompi"
           then:
             - Viskores_DIR=$PREFIX cmake -GNinja -S $RECIPE_DIR/mpi_test/ -B mpi_test_build
             - cmake --build mpi_test_build
-            - if: x86_64
+            - if: build_platform == target_platform
               then:
                 - if: mpi == "openmpi"
                   then:
@@ -135,7 +136,8 @@ requirements:
     - if: osx
       then: llvm-openmp
   run:
-    # hdf5 (mpi_<mpi>_* builds) run_exports its matching build string
+    # the MPI implementation is listed explicitly; hdf5 needs no entry here,
+    # since its mpi_<mpi>_* builds run_export the matching build string
     - if: mpi != "nompi"
       then: ${{ mpi }}
     - if: cuda_compiler_version != "None"
