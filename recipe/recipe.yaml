@@ -7,6 +7,9 @@ context:
   # note: not named build_number, since rattler-build overrides that variable
   # with the final build number when rendering build.string
   build: 2
+  # the nompi variant is prioritized via a +100 build number offset; used by
+  # both build.number and build.string, so the offset is defined only once
+  final_build_number: ${{ build | int + 100 if mpi == "nompi" else build }}
   # MPI variants (see recipe/variants.yaml): nompi, mpich, openmpi
   # The build string starts with this prefix, so packages can depend on:
   #   `viskores * mpi_mpich_*` for mpich
@@ -58,8 +61,8 @@ source:
 
 build:
   # prioritize the nompi variant via the build number
-  number: ${{ build | int + 100 if mpi == "nompi" else build }}
-  string: ${{ mpi_prefix }}_${{ device }}_h${{ hash }}_${{ build | int + 100 if mpi == "nompi" else build }}
+  number: ${{ final_build_number }}
+  string: ${{ mpi_prefix }}_${{ device }}_h${{ hash }}_${{ final_build_number }}
   skip:
     - cuda_compiler_version != "None" and win
     # only nompi is supported on Windows
@@ -79,12 +82,14 @@ build:
         - cmake --install build
         - Viskores_DIR=$PREFIX cmake -GNinja -S $SRC_DIR/examples/smoke_test/ -B smoke_test_build
         - cmake --build smoke_test_build
-        - if: x86_64
+        # run on all native builds (incl. osx-arm64 and linux-aarch64)
+        - if: build_platform == target_platform
           then:
             - ./smoke_test_build/smoke_test
         # MPI: build a small program against the installed package and run it on
         # two ranks; it checks a global (MPI-reduced) field range. It runs on all
-        # native builds (incl. osx-arm64 and linux-aarch64), not when cross-compiling.
+        # native builds (incl. osx-arm64 and linux-aarch64); note that the recipe
+        # does not support cross-compiling as is (no ${CMAKE_ARGS}, no build MPI).
         - if: mpi != "nompi"
           then:
             - Viskores_DIR=$PREFIX cmake -GNinja -S $RECIPE_DIR/mpi_test/ -B mpi_test_build
@@ -95,7 +100,8 @@ build:
                   then:
                     - export OMPI_ALLOW_RUN_AS_ROOT=1
                     - export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
-                - mpiexec -n 2 ./mpi_test_build/mpi_test 2
+                # use the launcher of the host MPI explicitly, not the first one on PATH
+                - $PREFIX/bin/mpiexec -n 2 ./mpi_test_build/mpi_test 2
     - if: win
       then:
         - cmake -GNinja -S %SRC_DIR% -B build -DCMAKE_INSTALL_PREFIX=%LIBRARY_PREFIX% ${{ common_flags }} ${{ mpi_flags }}
@@ -143,6 +149,13 @@ requirements:
     - if: cuda_compiler_version != "None"
       then:
         - __cuda
+  run_constraints:
+    # All vtk-base builds so far are built against nompi viskores, and the
+    # vtk-base 9.7.x builds before this change only depend on
+    # `viskores >=1.2.0,<1.3.0a0`: keep them away from the (ABI incompatible)
+    # MPI builds. Remove once vtk-base has variants built against `viskores * mpi_*`.
+    - if: mpi != "nompi"
+      then: vtk-base <0a0
 
 tests:
   - script:
